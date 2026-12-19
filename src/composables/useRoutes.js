@@ -4,6 +4,7 @@
  * 负责折线增删改、点位表格同步和地图图层更新，不处理文件读写。
  */
 import L from 'leaflet';
+import {toRaw} from 'vue';
 import {Message, Modal} from '@arco-design/web-vue';
 import {MAPS} from '../config/mapConfig';
 import {JSONStringifyOrdered, deepMerge} from '../utils/json';
@@ -23,7 +24,7 @@ import {
   showAddPointModal,
 } from '../stores/editor';
 import {saveLocal} from '../utils/storage';
-import {switchMap} from './useMap';
+import {ROUTE_EDIT_EVENTS, switchMap} from './useMap';
 import {snapshotPolyline, ensureHistoryRoute} from './useHistory';
 import {COORDINATE_PRECISION} from '../constants/editor';
 
@@ -255,14 +256,6 @@ export function removeHighlightMarker() {
 }
 
 /**
- * 地图折线被 Geoman 编辑后同步点位数据。
- */
-export function handleMapPointChange(e) {
-  removeHighlightMarker();
-  updatePolyline(e.target);
-}
-
-/**
  * 按当前点位数组重绘折线并重排序号。
  */
 export function updateMapFromPolyLine(polyline) {
@@ -274,6 +267,8 @@ export function updateMapFromPolyLine(polyline) {
   });
   if (typeof polyline.layer?.setLatLngs === 'function') {
     polyline.layer.setLatLngs(latlngs);
+    // 撤销或从表格增删点位后，编辑手柄也要按新的顶点顺序重建。
+    if (polyline.layer.pm?.enabled()) polyline.layer.pm.enable();
   }
   if (polylines.value[selectedPolylineIndex.value] === polyline) refreshRoutePointMarkers();
 }
@@ -399,7 +394,7 @@ function createImportedPolyline(importedData, filePath, processedInfo) {
   const layer = L.polyline(positions, {
     ...ROUTE_STYLE,
   }).addTo(map.value);
-  layer.on('pm:edit', handleMapPointChange);
+  layer.on(ROUTE_EDIT_EVENTS, handleMapPointChange);
 
   const newPolyline = {
     name: importedData.info.name,
@@ -478,47 +473,52 @@ export function renamePolyline(index, newName) {
 }
 
 /**
- * 按地图折线顶点更新对应路线的点位坐标。
+ * 按 Geoman 的顶点下标同步点位。增删时 pm:edit 先触发，不含变动下标。
  */
-export function updatePolyline(layer) {
-  const index = polylines.value.findIndex((p) => p.layer === layer);
-  if (index !== -1) {
-    const currentPositions = polylines.value[index].positions;
-    const newLatLngs = layer.getLatLngs();
+export function handleMapPointChange(e) {
+  const index = e.indexPath?.[0];
+  if (!Number.isInteger(index) || index < 0 || e.intersectionReset) return;
 
-    if (currentPositions.length === newLatLngs.length) {
-      currentPositions.forEach((pos, idx) => {
-        const gamePos = coordinateConverter.value.main1024ToGame(newLatLngs[idx].lng, newLatLngs[idx].lat);
-        pos.x = gamePos.x;
-        pos.y = gamePos.y;
-      });
-    } else {
-      const updatedPositions = newLatLngs.map((latlng, idx) => {
-        const gamePos = coordinateConverter.value.main1024ToGame(latlng.lng, latlng.lat);
-        const existingPosition = currentPositions.find((pos) => pos.x === gamePos.x && pos.y === gamePos.y);
+  const route = polylines.value.find((p) => toRaw(p.layer) === toRaw(e.target));
+  if (!route) return;
+  const positions = route.positions;
+  const latlngs = route.layer.getLatLngs();
+  const selected = positions[selectedPointIndex.value];
 
-        if (existingPosition) {
-          return {
-            ...existingPosition,
-            id: idx + 1,
-            x: gamePos.x,
-            y: gamePos.y
-          };
-        } else {
-          return {
-            id: idx + 1,
-            x: gamePos.x,
-            y: gamePos.y,
-            action: '',
-            move_mode: 'walk',
-            type: idx === 0 ? 'teleport' : 'path',
-            action_params: ''
-          };
-        }
-      });
-      polylines.value[index].positions = updatedPositions;
+  if (e.type === 'pm:vertexremoved') {
+    if (!positions[index]) return;
+    positions.splice(index, 1);
+    // 折线不足两个顶点时 Geoman 会移除整个图层，仍需保留未删除的点。
+    if (!latlngs.length) {
+      updateMapFromPolyLine(route);
+      route.layer.addTo(map.value);
     }
-    if (index === selectedPolylineIndex.value) refreshRoutePointMarkers();
+  } else {
+    const latlng = latlngs[index];
+    if (!latlng) return;
+    const {x, y} = coordinateConverter.value.main1024ToGame(latlng.lng, latlng.lat);
+    if (e.type === 'pm:vertexadded') {
+      positions.splice(index, 0, {
+        id: index + 1,
+        x, y,
+        action: '',
+        move_mode: 'walk',
+        type: index === 0 ? 'teleport' : 'path',
+        action_params: ''
+      });
+    } else if (positions[index]) {
+      positions[index].x = x;
+      positions[index].y = y;
+    }
+  }
+
+  if (e.type !== 'pm:markerdragend') {
+    positions.forEach((pos, idx) => pos.id = idx + 1);
+  }
+  if (route === polylines.value[selectedPolylineIndex.value]) {
+    removeHighlightMarker();
+    selectedPointIndex.value = positions.indexOf(selected);
+    refreshRoutePointMarkers();
   }
 }
 
@@ -642,32 +642,12 @@ export function deletePolyline(index) {
 export function handleChange(newData) {
   const polyline = polylines.value[selectedPolylineIndex.value];
 
-  let selectedPoint = null;
-  if (selectedPointIndex.value >= 0 && selectedPointIndex.value < polyline.positions.length) {
-    const oldRecord = polyline.positions[selectedPointIndex.value];
-    selectedPoint = {x: oldRecord.x, y: oldRecord.y};
-  }
-
-  newData.forEach((item, index) => item.id = index + 1);
+  const selectedPoint = polyline.positions[selectedPointIndex.value];
   // 保留点位对象身份，供表格重排动画和选中状态稳定追踪。
   polyline.positions = [...newData];
 
-  const latlngs = newData.map((pos) => {
-    const main1024Pos = coordinateConverter.value.gameToMain1024(pos.x, pos.y);
-    return L.latLng(main1024Pos.y, main1024Pos.x);
-  });
-  polyline.layer.setLatLngs(latlngs);
-
-  if (selectedPoint) {
-    const newIndex = polyline.positions.findIndex((pos) => pos.x === selectedPoint.x && pos.y === selectedPoint.y);
-    if (newIndex !== -1) {
-      selectedPointIndex.value = newIndex;
-      const newRecord = polyline.positions[newIndex];
-      selectPoint(newRecord);
-    } else {
-      selectedPointIndex.value = -1;
-    }
-  }
+  updateMapFromPolyLine(polyline);
+  if (selectedPoint) selectPoint(selectedPoint);
 }
 
 /**
@@ -714,7 +694,7 @@ export function createRouteFromPoints(records) {
   for (const point of positions) {
     delete point.locked;
   }
-  route.layer.on('pm:edit', handleMapPointChange);
+  route.layer.on(ROUTE_EDIT_EVENTS, handleMapPointChange);
   updateMapFromPolyLine(route);
   polylines.value.push(route);
   selectPolyline(polylines.value.length - 1);
@@ -860,7 +840,7 @@ export function addNewPoint(x, y) {
       ...ROUTE_STYLE,
     }).addTo(map.value);
     map.value.setZoom(2);
-    layer.on('pm:edit', handleMapPointChange);
+    layer.on(ROUTE_EDIT_EVENTS, handleMapPointChange);
     addPolyline(layer, '未命名路径');
   } else {
     const polyline = polylines.value[selectedPolylineIndex.value];
@@ -966,7 +946,7 @@ export function mergePolylines(routes, name, removeSources = false) {
     return L.latLng(main1024Pos.y, main1024Pos.x);
   });
   const layer = L.polyline(latlngs, {...ROUTE_STYLE}).addTo(map.value);
-  layer.on('pm:edit', handleMapPointChange);
+  layer.on(ROUTE_EDIT_EVENTS, handleMapPointChange);
 
   const mergedRoute = {
     name: mergedName,
@@ -1054,7 +1034,7 @@ export function addSpliePolyline(importedData) {
   }), {
     ...ROUTE_STYLE,
   }).addTo(map.value);
-  layer.on('pm:edit', handleMapPointChange);
+  layer.on(ROUTE_EDIT_EVENTS, handleMapPointChange);
   importedData.layer = layer;
   polylines.value.push(importedData);
   selectedPolylineIndex.value = polylines.value.length - 1;

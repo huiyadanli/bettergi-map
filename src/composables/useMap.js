@@ -25,6 +25,8 @@ import {
 } from '../stores/editor';
 import {resetHistory} from './useHistory';
 
+export const ROUTE_EDIT_EVENTS = 'pm:vertexadded pm:vertexremoved pm:markerdragend';
+
 // 画完折线后交给路线模块建档
 let onPolylineCreate = null;
 // 地图上改点后同步表格坐标
@@ -265,7 +267,7 @@ export async function initMap() {
   map.value.on('pm:create', (e) => {
     if (e.layer instanceof L.Polyline) {
       onPolylineCreate?.(e.layer);
-      e.layer.on('pm:edit', onMapPointChange);
+      e.layer.on(ROUTE_EDIT_EVENTS, onMapPointChange);
     }
   });
 }
